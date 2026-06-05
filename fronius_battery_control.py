@@ -12,13 +12,15 @@ Usage:
     python3 fronius_battery_control.py --host 192.168.1.100 --action force_charge [--rate 3000] [--rvrt 900]
     python3 fronius_battery_control.py --host 192.168.1.100 --action force_discharge [--rate 3000] [--rvrt 900]
     python3 fronius_battery_control.py --host 192.168.1.100 --action hold [--rvrt 900]
+    python3 fronius_battery_control.py --host 192.168.1.100 --action pv_top_up [--rvrt 900]
     python3 fronius_battery_control.py --host 192.168.1.100 --action reset
     python3 fronius_battery_control.py --host 192.168.1.100 --action status
 
 Actions:
     force_charge    - Force battery to charge from grid at specified rate
     force_discharge - Force battery to discharge at specified rate
-    hold            - Prevent battery from discharging (solar charging still allowed)
+    hold            - Prevent battery from charging or discharging
+    pv_top_up       - Prevent battery from discharging (solar charging still allowed)
     reset           - Return to automatic/default mode
     status          - Read and display current register values
 
@@ -50,7 +52,6 @@ import socket
 import struct
 import sys
 import time
-
 # =============================================================================
 # SunSpec Storage Register Map - Fronius Symo GEN24 10.0 (ROW 1.39.5-1)
 #
@@ -313,6 +314,8 @@ def read_status(client):
     elif storctl_mod == 3 and inwrte < 0:
         mode = "force_discharge"
     elif storctl_mod == STORCTL_DISCHARGE_LIMIT and outwrte == 0:
+        mode = "pv_top_up"
+    elif storctl_mod == 3 and outwrte == 0:
         mode = "hold"
     else:
         mode = f"custom (StorCtl_Mod={storctl_mod})"
@@ -388,7 +391,7 @@ def apply_control(client, action, rate_watts=None, rvrt_seconds=900):
             (REG_STORCTL_MOD, 3),
         ]
 
-    elif action == "hold":
+    elif action == "pv_top_up":
         # Hold (prevent discharge, allow solar charging):
         #   StorCtl_Mod = 2     apply discharge limit (bit 1)
         #   OutWRte = 0         0% discharge allowed
@@ -398,6 +401,19 @@ def apply_control(client, action, rate_watts=None, rvrt_seconds=900):
             (REG_OUTWRTE,     0),
             (REG_INWRTE,      10000),
             (REG_STORCTL_MOD, STORCTL_DISCHARGE_LIMIT),
+        ]
+
+    elif action == "hold":
+        rate_pct_value = watts_to_register_pct(0, wchamax)
+        # Hold (prevent discharge, allow solar charging):
+        #   StorCtl_Mod = 3     apply both charge and discharge limits (bits 0+1)
+        #   OutWRte = 0         0% discharge allowed
+        #   InWRte = 0          0% charge from solar allowed
+        writes = [
+            (REG_RVRT_TMS,    rvrt_seconds),
+            (REG_OUTWRTE,     0),
+            (REG_INWRTE,      0),
+            (REG_STORCTL_MOD, 3),
         ]
 
     elif action == "reset":
@@ -446,9 +462,10 @@ def verify_write(client, action, max_attempts=3, delay=2):
             return True, status
         if action == "force_discharge" and status["storctl_mod"] == 3:
             return True, status
-        if action == "hold"           and status["storctl_mod"] == STORCTL_DISCHARGE_LIMIT:
+        if action == "pv_top_up"      and status["storctl_mod"] == STORCTL_DISCHARGE_LIMIT:
             return True, status
-
+        if action == "hold"           and status["storctl_mod"] == 3:
+            return True, status
     return False, status
 
 
@@ -462,7 +479,7 @@ def main():
         epilog=__doc__
     )
     parser.add_argument("--action",   required=True,
-                        choices=["force_charge", "force_discharge", "hold", "reset", "status"],
+                        choices=["force_charge", "force_discharge", "pv_top_up", "hold", "reset", "status"],
                         help="Control action to perform")
     parser.add_argument("--host",     required=True,
                         help="Inverter IP address")
